@@ -1,0 +1,119 @@
+name: Build CEF
+run-name: CEF ${{ inputs.cef_version || 'of CEF_VERSION' }} with codecs (${{ inputs.platforms || 'windows64' }})
+
+# Builds CEF from source for Windows, with H.264 and AAC played by the decoders of
+# Windows (see README.md). A build is a chain of jobs (build-platform.yml), on
+# GitHub's standard runners, which cost nothing in a public repository. The
+# result goes in a draft release.
+#
+# Starts when CEF_VERSION, a patch or build-request changes on a claude/ branch, or
+# by hand:
+# Actions > Build CEF > Run workflow.
+
+on:
+  push:
+    branches: ["claude/**"]
+    paths: [CEF_VERSION, build-request, "patches/**"]
+  workflow_dispatch:
+    inputs:
+      platforms:
+        description: Platforms to build, comma-separated, as in platforms.json
+        default: windows64
+      cef_version:
+        description: CEF version, as in the official archive names; empty = the file CEF_VERSION
+        default: ""
+      gn_defines:
+        description: GN args added to, and overriding, those of scripts/cef-build.sh
+        default: ""
+      pgo:
+        description: Optimize with Chromium's PGO profiles, as the official builds do
+        type: boolean
+        default: true
+      variables:
+        description: Variables of the platforms' scripts, NAME=value separated by spaces
+        default: ""
+      resume_run:
+        description: Carry on from the build tree that another run left (its run id); empty = check out
+        default: ""
+      resume_part:
+        description: The number of that tree's job, as in its artifact cef-state-<platform>-<part>
+        default: ""
+      clean:
+        description: Build everything, without the objects of the previous build
+        type: boolean
+        default: false
+
+# The build jobs run Chromium's toolchains and hooks for hours: they only read
+# the repository, and delete this run's artifacts. Only the last job writes the
+# release.
+permissions:
+  contents: read
+  actions: write # deleting the build trees that the next job unpacked
+
+# One run per set of platforms: a retry of one platform does not wait for the
+# build of another.
+concurrency:
+  group: build-${{ inputs.platforms || 'windows64' }}
+  cancel-in-progress: false
+
+jobs:
+  platforms:
+    name: Platforms
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.matrix.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Read platforms.json
+        id: matrix
+        env:
+          PLATFORMS: ${{ inputs.platforms || 'windows64' }}
+        run: |
+          matrix="$(scripts/matrix.sh "$PLATFORMS")"
+          echo "$matrix" | jq .
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: ${{ matrix.platform }}
+    needs: platforms
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.platforms.outputs.matrix) }}
+    uses: ./.github/workflows/build-platform.yml
+    with:
+      platform: ${{ matrix.platform }}
+      runner: ${{ matrix.runner }}
+      cef_version: ${{ inputs.cef_version }}
+      gn_defines: ${{ inputs.gn_defines }}
+      pgo: ${{ github.event_name == 'push' || inputs.pgo }}
+      variables: ${{ inputs.variables }}
+      resume_run: ${{ inputs.resume_run }}
+      resume_part: ${{ inputs.resume_part }}
+      clean: ${{ inputs.clean || false }}
+
+  # Puts the result in a draft release, where it stays when the run's artifacts
+  # expire, then deletes the build trees that are left.
+  publish:
+    name: Publish as a draft
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # the release
+      actions: write # deleting the build trees
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: cef-distrib-*
+          path: ${{ runner.temp }}/cef-distrib
+      - run: scripts/cef-build.sh publish
+      - run: scripts/cef-build.sh drop-artifacts cef-state-
